@@ -209,9 +209,23 @@ void setup() {
     } else {
       Serial.println("\n[Power] Wake from Deep Sleep (Class A cycle).");
       the_mesh.executeAllActiveCommands();
-      active_until_ms = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
+
+      // Cửa sổ nhận lệnh RX Window trước khi ngủ lại
+      uint32_t rx_end = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
       Serial.printf("[Power] RX Window open for %u seconds...\n", mb_mgr.cfg.rx_window_sec);
-      cycle_done = true;
+      while (millis() < rx_end) {
+        the_mesh.loop();
+        delay(10);
+      }
+
+      uint32_t sleep_sec = (mb_mgr.cfg.cycle_sec > mb_mgr.cfg.rx_window_sec) ?
+                           (mb_mgr.cfg.cycle_sec - mb_mgr.cfg.rx_window_sec) : mb_mgr.cfg.cycle_sec;
+      if (sleep_sec < 5) sleep_sec = 5;
+
+      Serial.printf("[Power] RX Window closed. Entering Deep Sleep for %u seconds...\n", sleep_sec);
+      Serial.flush();
+      modbus.end();
+      board.enterDeepSleep(sleep_sec);
     }
   } else {
     // Cold boot (cắm cáp USB hoặc bấm nút Reset cứng):
@@ -266,14 +280,21 @@ void loop() {
             break;
           }
 
-          Serial.println("[Power] 'powersave' received! Entering Deep Sleep cycle now...");
+          Serial.println("[Power] 'powersave' received! Reading sensors, sending & sleeping immediately...");
           mb_mgr.cfg.sleep_mode = 1;
           mb_mgr.saveConfig();
           the_mesh.executeAllActiveCommands();
-          active_until_ms = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
-          Serial.printf("[Power] RX Window open for %u seconds before sleep...\n", mb_mgr.cfg.rx_window_sec);
-          cycle_done = true;
           command[0] = 0;
+
+          // Đi ngủ Deep Sleep ngay lập tức (không chờ thêm)
+          uint32_t sleep_sec = (mb_mgr.cfg.cycle_sec > mb_mgr.cfg.rx_window_sec) ?
+                               (mb_mgr.cfg.cycle_sec - mb_mgr.cfg.rx_window_sec) : mb_mgr.cfg.cycle_sec;
+          if (sleep_sec < 5) sleep_sec = 5;
+
+          Serial.printf("[Power] Entering Deep Sleep for %u seconds...\n", sleep_sec);
+          Serial.flush();
+          modbus.end();
+          board.enterDeepSleep(sleep_sec);
           break;
         }
 
@@ -283,7 +304,8 @@ void loop() {
           Serial.print("  -> "); Serial.println(reply);
         }
         command[0] = 0;
-        if (active_until_ms != 0xFFFFFFFFUL) {
+        // Chỉ gia hạn thức nếu không ở chế độ Deep Sleep
+        if (mb_mgr.cfg.sleep_mode != 1 && active_until_ms != 0xFFFFFFFFUL) {
           extendAwakeWindow(30000UL);
         }
       }
@@ -292,7 +314,9 @@ void loop() {
       command[len++] = c;
       command[len] = 0;
       Serial.print(c);
-      extendAwakeWindow(30000UL); // Gia hạn thời gian thức khi người dùng tương tác
+      if (mb_mgr.cfg.sleep_mode != 1) {
+        extendAwakeWindow(30000UL); // Gia hạn thời gian thức khi người dùng tương tác
+      }
     }
   }
 
@@ -300,40 +324,14 @@ void loop() {
   the_mesh.loop();
 
   // 3. Quản lý năng lượng theo sleep_mode
-  if (mb_mgr.cfg.sleep_mode == 1) {
-    // Nếu chưa cài Private Channel thì không bao giờ ngủ, giữ nguyên chế độ cấu hình
-    if (!mb_mgr.hasValidChannel()) {
-      return;
-    }
-
-    // MODE 1: Deep Sleep (Class A style)
-    if (!cycle_done && millis() >= active_until_ms) {
-      // Hết thời gian chờ ban đầu của cold boot -> chạy chu kỳ gửi đầu tiên
-      the_mesh.executeAllActiveCommands();
-      active_until_ms = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
-      Serial.printf("[Power] RX Window open for %u seconds...\n", mb_mgr.cfg.rx_window_sec);
-      cycle_done = true;
-    }
-
-    if (cycle_done && millis() >= active_until_ms) {
-      // Hết cửa sổ nhận lệnh RX Window -> Đi ngủ Deep Sleep
-      uint32_t sleep_sec = (mb_mgr.cfg.cycle_sec > mb_mgr.cfg.rx_window_sec) ?
-                           (mb_mgr.cfg.cycle_sec - mb_mgr.cfg.rx_window_sec) : mb_mgr.cfg.cycle_sec;
-      if (sleep_sec < 5) sleep_sec = 5;
-
-      Serial.printf("[Power] RX Window closed. Entering Deep Sleep for %u seconds...\n", sleep_sec);
-      Serial.flush();
-      modbus.end();
-      board.enterDeepSleep(sleep_sec);
-    }
-  } else if (mb_mgr.cfg.sleep_mode == 2) {
+  if (mb_mgr.cfg.sleep_mode == 2) {
     // MODE 2: Light Sleep (CPU ngủ nhẹ, đánh thức ngay khi có gói tin LoRa trên DIO1)
     the_mesh.checkAndPerformAutoSend();
     if (!Serial.available()) {
       board.sleep(1);
     }
   } else {
-    // MODE 0: Always On (Không ngủ, dùng để test liên tục)
+    // MODE 0 / Cold boot: chạy auto send nếu được cấu hình
     the_mesh.checkAndPerformAutoSend();
   }
 }
