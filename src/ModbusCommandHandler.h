@@ -6,7 +6,8 @@
 #include <SPIFFS.h>
 #include "RS485Modbus.h"
 
-#define MB_CONFIG_FILE "/mb_cfg_v2.bin"
+#define MB_CONFIG_FILE "/mb_cfg_v3.bin"
+#define MB_CONFIG_FILE_V2 "/mb_cfg_v2.bin"
 #define MAX_MB_CMDS 16
 
 #ifndef MAX_TEXT_LEN
@@ -58,6 +59,10 @@ struct ModbusSystemConfig {
   uint8_t  channel_secret[32];    // Khóa bí mật
   uint8_t  channel_hash[1];       // Hash kênh
   uint8_t  is_private;            // 0: Public, 1: Private
+  uint8_t  sleep_mode;            // 0: Always On, 1: Deep Sleep (mặc định), 2: Light Sleep
+  uint8_t  rx_window_sec;         // Cửa sổ nhận lệnh sau khi gửi (mặc định 5s)
+  int8_t   rs485_pwr_pin;         // Chân điều khiển nguồn RS485 (-1 nếu không dùng)
+  uint8_t  reserved;              // Căn chỉnh bộ nhớ
   ModbusCmdItem cmds[MAX_MB_CMDS];// Bảng 16 lệnh đọc
 };
 
@@ -68,25 +73,48 @@ public:
   ModbusCommandHandler() : _current_cmd_idx(0), _is_running_cycle(false),
                            _next_dg_time(0), _next_cycle_start(0) {}
 
-  void loadConfig() {
+  void loadConfig(RS485Modbus* modbus = nullptr) {
     if (SPIFFS.exists(MB_CONFIG_FILE)) {
       File f = SPIFFS.open(MB_CONFIG_FILE, "r");
       if (f && f.size() == sizeof(ModbusSystemConfig)) {
         f.read((uint8_t*)&cfg, sizeof(ModbusSystemConfig));
         f.close();
+        if (modbus) modbus->setPwrPin(cfg.rs485_pwr_pin);
         return;
       }
       if (f) f.close();
+    }
+
+    // Tương thích ngược phiên bản v2 nếu có
+    if (SPIFFS.exists(MB_CONFIG_FILE_V2)) {
+      File f2 = SPIFFS.open(MB_CONFIG_FILE_V2, "r");
+      if (f2) {
+        // Đọc phần header v2 cũ (bỏ qua nếu không đúng cấu trúc)
+        f2.read((uint8_t*)&cfg, sizeof(uint32_t) * 2 + 32 + 32 + 1 + 1);
+        f2.seek(sizeof(uint32_t) * 2 + 32 + 32 + 1 + 1);
+        f2.read((uint8_t*)cfg.cmds, sizeof(ModbusCmdItem) * MAX_MB_CMDS);
+        f2.close();
+        cfg.sleep_mode = 1;
+        cfg.rx_window_sec = 5;
+        cfg.rs485_pwr_pin = -1;
+        cfg.reserved = 0;
+        saveConfig();
+        if (modbus) modbus->setPwrPin(cfg.rs485_pwr_pin);
+        return;
+      }
     }
 
     // Cấu hình mặc định
     memset(&cfg, 0, sizeof(ModbusSystemConfig));
     cfg.cycle_sec = 120;     // Mặc định 2 phút
     cfg.cycle_dg_sec = 20;   // Mặc định 20 giây giữa các datagram
-    strcpy(cfg.channel_name, "Public");
+    cfg.channel_name[0] = 0; // Để trống: bắt buộc người dùng cấu hình Private Channel trước khi phát
     cfg.is_private = 0;
-    cfg.channel_hash[0] = MESHCORE_PUBLIC_HASH;
-    memcpy(cfg.channel_secret, MESHCORE_PUBLIC_PSK, 16);
+    cfg.sleep_mode = 1;      // Mặc định bật Deep Sleep (Class A)
+    cfg.rx_window_sec = 5;   // Cửa sổ nhận lệnh 5 giây
+    cfg.rs485_pwr_pin = -1;  // Chưa kích hoạt chân ngắt nguồn RS485
+    cfg.reserved = 0;
+    if (modbus) modbus->setPwrPin(cfg.rs485_pwr_pin);
   }
 
   void saveConfig() {
@@ -95,6 +123,10 @@ public:
       f.write((const uint8_t*)&cfg, sizeof(ModbusSystemConfig));
       f.close();
     }
+  }
+
+  bool hasValidChannel() const {
+    return (cfg.is_private && cfg.channel_name[0] != 0);
   }
 
   // Đếm số lượng lệnh cmd_id đang được kích hoạt
@@ -239,10 +271,12 @@ public:
     if (strcmp(command, "mb help") == 0 || strcmp(command, "mb") == 0) {
       snprintf(reply, reply_size,
         "CLI:\n"
-        "  mb cmd <id(0-15)> <slave> <func:3|4> <reg> <len> <type:u16|s16|u32|s32|float|hex|string> <endian:abcd|cdab|badc|dcba>\n"
+        "  mb chan <name> <hex_key_or_password> -> [REQUIRED] Set Private Channel\n"
+        "  powersave | mb powersave -> Start Deep Sleep cycle\n"
+        "  mb cmd <id(0-15)> <slave> <func:3|4> <reg> <len> <type> <endian>\n"
         "  mb cmd del <id> | mb cmd list\n"
-        "  mb cycle <sec> | mb cycle_dg <sec> | mb chan <name> [hex_key/pass]\n"
-        "  mb read <slave> <func> <reg> <len> | mb write <slave> <reg> <val> | mb scan [s e]");
+        "  mb cycle <sec> | mb cycle_dg <sec>\n"
+        "  mb sleep [mode 0|1|2] [rx <sec>] [pwr <pin>]");
       return true;
     }
 
@@ -250,8 +284,9 @@ public:
     if (strcmp(command, "mb cmd list") == 0 || strcmp(command, "mb list") == 0) {
       char* p = reply;
       int active = getActiveCmdCount();
-      p += snprintf(p, reply_size - (p - reply), "Cycle:%us Dg:%us (MinReq:%us) Active:%d/%d\n",
-                    cfg.cycle_sec, cfg.cycle_dg_sec, getMinSafeCycle(), active, MAX_MB_CMDS);
+      const char* sm_tag = (cfg.sleep_mode == 1) ? "DeepSleep" : (cfg.sleep_mode == 2) ? "LightSleep" : "AlwaysOn";
+      p += snprintf(p, reply_size - (p - reply), "Cycle:%us Dg:%us Sleep:%s Rx:%us Pwr:%d Active:%d/%d\n",
+                    cfg.cycle_sec, cfg.cycle_dg_sec, sm_tag, cfg.rx_window_sec, cfg.rs485_pwr_pin, active, MAX_MB_CMDS);
 
       for (int i = 0; i < MAX_MB_CMDS; i++) {
         if (!cfg.cmds[i].enabled) continue;
@@ -368,43 +403,79 @@ public:
       return true;
     }
 
-    // 7. mb chan <name> [key]
+    // 7. mb sleep [mode 0|1|2] [rx <sec>] [pwr <pin>]
+    if (strcmp(command, "powersave") == 0 || strcmp(command, "mb powersave") == 0) {
+      cfg.sleep_mode = 1;
+      saveConfig();
+      snprintf(reply, reply_size, "OK: Powersave engaged. Starting Deep Sleep mode...");
+      return true;
+    }
+    if (strcmp(command, "mb sleep") == 0) {
+      const char* sm_str = (cfg.sleep_mode == 1) ? "DeepSleep (1)" :
+                           (cfg.sleep_mode == 2) ? "LightSleep (2)" : "AlwaysOn (0)";
+      snprintf(reply, reply_size, "Mode: %s, RxWin: %us, RS485 PwrPin: %d", sm_str, cfg.rx_window_sec, cfg.rs485_pwr_pin);
+      return true;
+    }
+    if (strncmp(command, "mb sleep mode ", 14) == 0) {
+      int m = atoi(command + 14);
+      if (m >= 0 && m <= 2) {
+        cfg.sleep_mode = (uint8_t)m;
+        saveConfig();
+        const char* sm_str = (m == 1) ? "DeepSleep" : (m == 2) ? "LightSleep" : "AlwaysOn";
+        snprintf(reply, reply_size, "OK: Sleep mode = %s (%d)", sm_str, m);
+      } else {
+        snprintf(reply, reply_size, "Err: mode 0 (AlwaysOn), 1 (DeepSleep), 2 (LightSleep)");
+      }
+      return true;
+    }
+    if (strncmp(command, "mb sleep rx ", 12) == 0) {
+      int rx = atoi(command + 12);
+      if (rx >= 1 && rx <= 60) {
+        cfg.rx_window_sec = (uint8_t)rx;
+        saveConfig();
+        snprintf(reply, reply_size, "OK: RX window = %ds", rx);
+      } else {
+        snprintf(reply, reply_size, "Err: rx must be 1-60s");
+      }
+      return true;
+    }
+    if (strncmp(command, "mb sleep pwr ", 13) == 0) {
+      int pin = atoi(command + 13);
+      cfg.rs485_pwr_pin = (int8_t)pin;
+      saveConfig();
+      modbus.setPwrPin(cfg.rs485_pwr_pin);
+      snprintf(reply, reply_size, "OK: RS485 pwr pin = %d", pin);
+      return true;
+    }
+
+    // 8. mb chan <name> <key>
     if (strncmp(command, "mb chan ", 8) == 0) {
       char name[32] = {0};
       char pass[64] = {0};
       int parts = sscanf(command + 8, "%31s %63s", name, pass);
-      if (parts < 1) {
-        snprintf(reply, reply_size, "Err: mb chan <name> [key]");
+      if (parts < 2 || strlen(pass) == 0) {
+        snprintf(reply, reply_size, "Err: Private key/password required! Usage: mb chan <name> <hex_key_or_password>");
         return true;
       }
       strncpy(cfg.channel_name, name, sizeof(cfg.channel_name) - 1);
+      cfg.is_private = 1;
+      memset(cfg.channel_secret, 0, 32);
 
-      if (parts >= 2 && strlen(pass) > 0) {
-        cfg.is_private = 1;
-        memset(cfg.channel_secret, 0, 32);
-
-        bool is_hex = (strlen(pass) == 32);
-        if (is_hex) {
-          for (int i = 0; i < 32; i++) {
-            if (!mesh::Utils::isHexChar(pass[i])) { is_hex = false; break; }
-          }
+      bool is_hex = (strlen(pass) == 32);
+      if (is_hex) {
+        for (int i = 0; i < 32; i++) {
+          if (!mesh::Utils::isHexChar(pass[i])) { is_hex = false; break; }
         }
+      }
 
-        if (is_hex) {
-          mesh::Utils::fromHex(cfg.channel_secret, 16, pass);
-          mesh::Utils::sha256(cfg.channel_hash, sizeof(cfg.channel_hash), cfg.channel_secret, 16);
-          snprintf(reply, reply_size, "OK: Channel '%s' key 16B hex (hash: 0x%02X)", name, cfg.channel_hash[0]);
-        } else {
-          mesh::Utils::sha256(cfg.channel_secret, 16, (const uint8_t*)pass, strlen(pass));
-          mesh::Utils::sha256(cfg.channel_hash, sizeof(cfg.channel_hash), cfg.channel_secret, 16);
-          snprintf(reply, reply_size, "OK: Channel '%s' pass text (hash: 0x%02X)", name, cfg.channel_hash[0]);
-        }
+      if (is_hex) {
+        mesh::Utils::fromHex(cfg.channel_secret, 16, pass);
+        mesh::Utils::sha256(cfg.channel_hash, sizeof(cfg.channel_hash), cfg.channel_secret, 16);
+        snprintf(reply, reply_size, "OK: Private channel '%s' configured (16B hex, hash: 0x%02X)", name, cfg.channel_hash[0]);
       } else {
-        cfg.is_private = 0;
-        cfg.channel_hash[0] = MESHCORE_PUBLIC_HASH;
-        memset(cfg.channel_secret, 0, 32);
-        memcpy(cfg.channel_secret, MESHCORE_PUBLIC_PSK, 16);
-        snprintf(reply, reply_size, "OK: Channel '%s' set as PUBLIC", name);
+        mesh::Utils::sha256(cfg.channel_secret, 16, (const uint8_t*)pass, strlen(pass));
+        mesh::Utils::sha256(cfg.channel_hash, sizeof(cfg.channel_hash), cfg.channel_secret, 16);
+        snprintf(reply, reply_size, "OK: Private channel '%s' configured (password, hash: 0x%02X)", name, cfg.channel_hash[0]);
       }
       saveConfig();
       return true;

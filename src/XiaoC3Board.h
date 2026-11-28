@@ -12,14 +12,17 @@ public:
 
     esp_reset_reason_t reason = esp_reset_reason();
     if (reason == ESP_RST_DEEPSLEEP) {
-      long wakeup_source = esp_sleep_get_gpio_wakeup_status(); //  esp_sleep_get_ext1_wakeup_status();
+      gpio_deep_sleep_hold_dis();
+#if defined(P_LORA_NSS)
+      gpio_hold_dis((gpio_num_t)P_LORA_NSS);
+#endif
+      long wakeup_source = esp_sleep_get_gpio_wakeup_status();
       if (wakeup_source & (1 << P_LORA_DIO_1)) {  // received a LoRa packet (while in deep sleep)
         startup_reason = BD_STARTUP_RX_PACKET;
       }
 
   #if defined(LORA_TX_BOOST_PIN)
       gpio_hold_dis((gpio_num_t) LORA_TX_BOOST_PIN);
-      gpio_deep_sleep_hold_dis();
   #endif
     }
 

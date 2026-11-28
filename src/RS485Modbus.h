@@ -4,15 +4,46 @@
 
 class RS485Modbus {
 public:
-  RS485Modbus(HardwareSerial& port, int8_t rx_pin, int8_t tx_pin, int8_t dir_pin = -1)
-    : _serial(port), _rx_pin(rx_pin), _tx_pin(tx_pin), _dir_pin(dir_pin) {}
+  RS485Modbus(HardwareSerial& port, int8_t rx_pin, int8_t tx_pin, int8_t dir_pin = -1, int8_t pwr_pin = -1)
+    : _serial(port), _rx_pin(rx_pin), _tx_pin(tx_pin), _dir_pin(dir_pin), _pwr_pin(pwr_pin) {}
+
+  void setPwrPin(int8_t pwr_pin) {
+    _pwr_pin = pwr_pin;
+  }
+
+  void powerOn() {
+    if (_pwr_pin >= 0) {
+      pinMode(_pwr_pin, OUTPUT);
+      digitalWrite(_pwr_pin, HIGH);
+      delay(20); // Delay ổn định nguồn cho IC RS485 & sensor
+    }
+  }
+
+  void powerOff() {
+    if (_pwr_pin >= 0) {
+      digitalWrite(_pwr_pin, LOW);
+      pinMode(_pwr_pin, INPUT_PULLDOWN);
+    }
+  }
 
   void begin(uint32_t baud = 9600) {
+    powerOn();
     if (_dir_pin >= 0) {
       pinMode(_dir_pin, OUTPUT);
       digitalWrite(_dir_pin, LOW);
     }
     _serial.begin(baud, SERIAL_8N1, _rx_pin, _tx_pin);
+  }
+
+  void end() {
+    _serial.end();
+    // Đưa các chân UART về trạng thái INPUT để tránh rò rỉ dòng qua diode bảo vệ khi ngủ
+    pinMode(_rx_pin, INPUT);
+    pinMode(_tx_pin, INPUT);
+    if (_dir_pin >= 0) {
+      pinMode(_dir_pin, INPUT);
+    }
+    powerOff();
   }
 
   static uint16_t calcCRC(const uint8_t* buf, int len) {
@@ -142,4 +173,5 @@ private:
   int8_t _rx_pin;
   int8_t _tx_pin;
   int8_t _dir_pin;
+  int8_t _pwr_pin;
 };

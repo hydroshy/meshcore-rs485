@@ -20,6 +20,18 @@
 RS485Modbus modbus(Serial1, RS485_RX_PIN, RS485_TX_PIN, -1);
 ModbusCommandHandler mb_mgr;
 
+// Quản lý trạng thái nguồn và cửa sổ thức (Awake Window)
+static uint32_t active_until_ms = 0;
+static bool is_wake_from_deepsleep = false;
+static bool cycle_done = false;
+
+void extendAwakeWindow(uint32_t extra_ms = 30000) {
+  uint32_t new_target = millis() + extra_ms;
+  if (new_target > active_until_ms) {
+    active_until_ms = new_target;
+  }
+}
+
 class ModbusSensorNode : public SensorMesh {
 public:
   ModbusSensorNode(mesh::MainBoard& b, mesh::Radio& r, mesh::MillisecondClock& ms,
@@ -28,6 +40,11 @@ public:
 
   // Gửi tin nhắn Text tối ưu vào Group Channel (Public hoặc Private)
   bool sendGroupTextMessage(const char* text) {
+    if (!mb_mgr.hasValidChannel()) {
+      Serial.println("[TX Skipped] No Private Channel set! Configure with 'mb chan <name> <key>'.");
+      return false;
+    }
+
     mesh::GroupChannel grp;
     grp.hash[0] = mb_mgr.cfg.channel_hash[0];
     memcpy(grp.secret, mb_mgr.cfg.channel_secret, 32);
@@ -46,6 +63,45 @@ public:
       return true;
     }
     return false;
+  }
+
+  // Thực hiện quét toàn bộ lệnh Modbus kích hoạt và gửi tin ngay (Class A Uplink)
+  void executeAllActiveCommands() {
+    int active = mb_mgr.getActiveCmdCount();
+    if (active == 0) return;
+
+    modbus.begin(RS485_BAUD);
+
+    for (int i = 0; i < MAX_MB_CMDS; i++) {
+      if (!mb_mgr.cfg.cmds[i].enabled) continue;
+
+      const auto& cmd = mb_mgr.cfg.cmds[i];
+      uint16_t raw_words[16];
+      char err_buf[40];
+      int n = modbus.readRegisters(cmd.slave_id, cmd.func, cmd.reg_addr, cmd.reg_length, raw_words, err_buf, sizeof(err_buf));
+
+      char val_str[36];
+      char datagram_msg[80];
+      if (n > 0) {
+        mb_mgr.formatValueString(cmd, raw_words, n, val_str, sizeof(val_str));
+        snprintf(datagram_msg, sizeof(datagram_msg), "#%d: %s", i, val_str);
+      } else {
+        snprintf(datagram_msg, sizeof(datagram_msg), "#%d: Err", i);
+      }
+
+      sendGroupTextMessage(datagram_msg);
+      Serial.printf("[TX -> %s] %s\n", mb_mgr.cfg.channel_name, datagram_msg);
+
+      // Chờ nhỏ giữa các gói tin để radio truyền xong
+      uint32_t wait_end = millis() + 600;
+      while (millis() < wait_end) {
+        loop();
+        delay(10);
+      }
+    }
+
+    // Tắt nguồn RS485 và giải phóng pin UART để triệt tiêu dòng rò rỉ khi ngủ
+    modbus.end();
   }
 
   void checkAndPerformAutoSend() {
@@ -67,6 +123,7 @@ protected:
 
   // CLI Handler ủy quyền cho ModbusCommandHandler xử lý
   bool handleCustomCommand(uint32_t sender_timestamp, char* command, char* reply) override {
+    extendAwakeWindow(30000UL); // Có lệnh gửi từ xa -> gia hạn cửa sổ thức thêm 30s
     return mb_mgr.handleCLI(command, reply, 160, modbus);
   }
 };
@@ -88,8 +145,12 @@ void setup() {
     esp_bt_controller_deinit();
   #endif
 
+  is_wake_from_deepsleep = (esp_reset_reason() == ESP_RST_DEEPSLEEP);
+
   Serial.begin(115200);
-  delay(1000);
+  if (!is_wake_from_deepsleep) {
+    delay(800);
+  }
 
   board.begin();
   if (!radio_init()) halt();
@@ -106,23 +167,62 @@ void setup() {
     store.save("_main", the_mesh.self_id);
   }
 
-  // Khởi tạo và nạp cấu hình lệnh Modbus từ Flash
-  mb_mgr.loadConfig();
+  // Khởi tạo và nạp cấu hình lệnh Modbus từ Flash (đồng bộ chân pwr_pin nếu có)
+  mb_mgr.loadConfig(&modbus);
 
   the_mesh.begin(&SPIFFS);
 
-  // Khởi động UART1 RS485 ở cuối setup() để đảm bảo độc quyền D6/D7
-  modbus.begin(RS485_BAUD);
-
 #if ENABLE_ADVERT_ON_BOOT == 1
-  the_mesh.sendSelfAdvertisement(16000, false);
+  // Khi thức dậy từ Deep Sleep định kỳ, bỏ qua quảng bá để tiết kiệm pin & airtime
+  if (!is_wake_from_deepsleep) {
+    the_mesh.sendSelfAdvertisement(16000, false);
+  }
 #endif
 
-  Serial.println("\n[MeshCore] Xiao ESP32-C3 Modbus Multi-Command Sensor Ready.");
-  Serial.println("Type 'mb help' or 'mb list' for command list.");
+  if (is_wake_from_deepsleep && mb_mgr.cfg.sleep_mode == 1) {
+    if (!mb_mgr.hasValidChannel()) {
+      Serial.println("\n[Power] Wake from Deep Sleep but NO Private Channel configured! Entering config mode.");
+      active_until_ms = 0xFFFFFFFFUL;
+    } else {
+      Serial.println("\n[Power] Wake from Deep Sleep (Class A cycle).");
+      the_mesh.executeAllActiveCommands();
+      active_until_ms = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
+      Serial.printf("[Power] RX Window open for %u seconds...\n", mb_mgr.cfg.rx_window_sec);
+      cycle_done = true;
+    }
+  } else {
+    // Cold boot (cắm cáp USB hoặc bấm nút Reset cứng):
+    // Luôn giữ ở chế độ thức và mở LoRa RX liên tục để cấu hình CLI thoải mái.
+    modbus.begin(RS485_BAUD);
+    Serial.println("\n========================================================");
+    Serial.println("[MeshCore] Xiao ESP32-C3 Sensor - CONFIG & DEBUG MODE");
+    Serial.println("========================================================");
+    const char* sm_tag = (mb_mgr.cfg.sleep_mode == 1) ? "DeepSleep (1)" :
+                         (mb_mgr.cfg.sleep_mode == 2) ? "LightSleep (2)" : "AlwaysOn (0)";
+    Serial.printf("Configured: SleepMode=%s | Cycle=%us | RxWin=%us | RS485 PwrPin=%d\n",
+                  sm_tag, mb_mgr.cfg.cycle_sec, mb_mgr.cfg.rx_window_sec, mb_mgr.cfg.rs485_pwr_pin);
+
+    if (mb_mgr.hasValidChannel()) {
+      Serial.printf("Private Channel: '%s' (hash: 0x%02X)\n", mb_mgr.cfg.channel_name, mb_mgr.cfg.channel_hash[0]);
+    } else {
+      Serial.println("\n*** ACTION REQUIRED: NO PRIVATE CHANNEL SET ***");
+      Serial.println("Public broadcasting is DISABLED for security & privacy.");
+      Serial.println("Configure Private Channel with:");
+      Serial.println("  mb chan <channel_name> <hex_key_or_password>");
+      Serial.println("Example: mb chan farm_net mySecretPassword123\n");
+    }
+
+    Serial.println("Node is currently AWAKE with full RX & CLI terminal active.");
+    Serial.println("Type 'powersave' (or 'mb powersave') to start Deep Sleep cycle.");
+    Serial.println("Type 'mb help' or 'mb list' for command list.\n");
+
+    // Khi khởi động lần đầu / cắm USB, giữ thức vĩnh viễn cho đến khi gõ 'powersave'
+    active_until_ms = 0xFFFFFFFFUL;
+  }
 }
 
 void loop() {
+  // 1. Nhận và xử lý CLI từ cổng USB Serial
   int len = strlen(command);
   while (Serial.available() && len < (int)sizeof(command) - 1) {
     char c = Serial.read();
@@ -131,17 +231,80 @@ void loop() {
       command[len] = 0;
     }
     Serial.print(c);
+    extendAwakeWindow(30000UL); // Gia hạn thời gian thức khi người dùng tương tác
   }
   if (len > 0 && command[len - 1] == '\r') {
     command[len - 1] = 0;
+
+    // Kiểm tra trực tiếp lệnh powersave từ cổng USB hoặc Mesh
+    if (strcasecmp(command, "powersave") == 0 || strcasecmp(command, "mb powersave") == 0) {
+      if (!mb_mgr.hasValidChannel()) {
+        Serial.println("\n[Error] Cannot start powersave! Please set Private Channel first:");
+        Serial.println("  mb chan <channel_name> <hex_key_or_password>");
+        command[0] = 0;
+        return;
+      }
+
+      Serial.println("\n[Power] 'powersave' received! Entering Deep Sleep cycle now...");
+      mb_mgr.cfg.sleep_mode = 1;
+      mb_mgr.saveConfig();
+      the_mesh.executeAllActiveCommands();
+      active_until_ms = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
+      Serial.printf("[Power] RX Window open for %u seconds before sleep...\n", mb_mgr.cfg.rx_window_sec);
+      cycle_done = true;
+      command[0] = 0;
+      return;
+    }
+
     char reply[160] = {0};
     the_mesh.handleCommand(NULL, 0, command, reply);
     if (reply[0]) {
       Serial.print("  -> "); Serial.println(reply);
     }
     command[0] = 0;
+    if (active_until_ms != 0xFFFFFFFFUL) {
+      extendAwakeWindow(30000UL);
+    }
   }
 
+  // 2. Mesh runtime: xử lý các gói tin LoRa Mesh nhận được
   the_mesh.loop();
-  the_mesh.checkAndPerformAutoSend();
+
+  // 3. Quản lý năng lượng theo sleep_mode
+  if (mb_mgr.cfg.sleep_mode == 1) {
+    // Nếu chưa cài Private Channel thì không bao giờ ngủ, giữ nguyên chế độ cấu hình
+    if (!mb_mgr.hasValidChannel()) {
+      return;
+    }
+
+    // MODE 1: Deep Sleep (Class A style)
+    if (!cycle_done && millis() >= active_until_ms) {
+      // Hết thời gian chờ ban đầu của cold boot -> chạy chu kỳ gửi đầu tiên
+      the_mesh.executeAllActiveCommands();
+      active_until_ms = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
+      Serial.printf("[Power] RX Window open for %u seconds...\n", mb_mgr.cfg.rx_window_sec);
+      cycle_done = true;
+    }
+
+    if (cycle_done && millis() >= active_until_ms) {
+      // Hết cửa sổ nhận lệnh RX Window -> Đi ngủ Deep Sleep
+      uint32_t sleep_sec = (mb_mgr.cfg.cycle_sec > mb_mgr.cfg.rx_window_sec) ?
+                           (mb_mgr.cfg.cycle_sec - mb_mgr.cfg.rx_window_sec) : mb_mgr.cfg.cycle_sec;
+      if (sleep_sec < 5) sleep_sec = 5;
+
+      Serial.printf("[Power] RX Window closed. Entering Deep Sleep for %u seconds...\n", sleep_sec);
+      Serial.flush();
+      modbus.end();
+      board.enterDeepSleep(sleep_sec);
+    }
+  } else if (mb_mgr.cfg.sleep_mode == 2) {
+    // MODE 2: Light Sleep (CPU ngủ nhẹ, đánh thức ngay khi có gói tin LoRa trên DIO1)
+    the_mesh.checkAndPerformAutoSend();
+    if (!Serial.available()) {
+      board.sleep(1);
+    }
+  } else {
+    // MODE 0: Always On (Không ngủ, dùng để test liên tục)
+    the_mesh.checkAndPerformAutoSend();
+  }
 }
