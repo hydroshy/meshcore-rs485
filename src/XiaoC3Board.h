@@ -16,6 +16,18 @@ public:
 #if defined(P_LORA_NSS)
       gpio_hold_dis((gpio_num_t)P_LORA_NSS);
 #endif
+#if defined(SX126X_RXEN)
+      if (SX126X_RXEN >= 0) gpio_hold_dis((gpio_num_t)SX126X_RXEN);
+#endif
+#if defined(P_LORA_RESET)
+      if (P_LORA_RESET >= 0) gpio_hold_dis((gpio_num_t)P_LORA_RESET);
+#endif
+#if defined(RS485_RX_PIN)
+      gpio_hold_dis((gpio_num_t)RS485_RX_PIN);
+#endif
+#if defined(RS485_TX_PIN)
+      gpio_hold_dis((gpio_num_t)RS485_TX_PIN);
+#endif
       long wakeup_source = esp_sleep_get_gpio_wakeup_status();
       if (wakeup_source & (1 << P_LORA_DIO_1)) {  // received a LoRa packet (while in deep sleep)
         startup_reason = BD_STARTUP_RX_PACKET;

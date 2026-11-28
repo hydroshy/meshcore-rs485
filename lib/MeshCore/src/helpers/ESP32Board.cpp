@@ -58,9 +58,24 @@ void ESP32Board::enterDeepSleep(uint32_t secs) {
   // Power off LoRa
   radio_driver.powerOff();
 
-  // Keep LoRa inactive during deepsleep
+  // Keep LoRa inactive during deepsleep & ngắt chân RF Switch RXEN
   digitalWrite(P_LORA_NSS, HIGH);
   gpio_hold_en((gpio_num_t)P_LORA_NSS);
+
+#ifdef SX126X_RXEN
+  if (SX126X_RXEN >= 0) {
+    digitalWrite(SX126X_RXEN, LOW);
+    pinMode(SX126X_RXEN, INPUT_PULLDOWN);
+    gpio_hold_en((gpio_num_t)SX126X_RXEN);
+  }
+#endif
+
+#ifdef P_LORA_RESET
+  if (P_LORA_RESET >= 0) {
+    digitalWrite(P_LORA_RESET, HIGH);
+    gpio_hold_en((gpio_num_t)P_LORA_RESET);
+  }
+#endif
 
   // Power off GPS if any
   if (sensors.getLocationProvider() != NULL) {
@@ -69,10 +84,9 @@ void ESP32Board::enterDeepSleep(uint32_t secs) {
 
   // Flush serial buffers
   Serial.flush();
-  delay(100);
+  delay(50);
 
   // Clear stale wakeup sources to avoid ghost wakeup
-  // This is required when Power Management and automatic lightsleep are enabled
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
 
   if (secs > 0) {

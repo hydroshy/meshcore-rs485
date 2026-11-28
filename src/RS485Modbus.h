@@ -13,6 +13,7 @@ public:
 
   void powerOn() {
     if (_pwr_pin >= 0) {
+      gpio_hold_dis((gpio_num_t)_pwr_pin);
       pinMode(_pwr_pin, OUTPUT);
       digitalWrite(_pwr_pin, HIGH);
       delay(20); // Delay ổn định nguồn cho IC RS485 & sensor
@@ -23,10 +24,14 @@ public:
     if (_pwr_pin >= 0) {
       digitalWrite(_pwr_pin, LOW);
       pinMode(_pwr_pin, INPUT_PULLDOWN);
+      gpio_hold_en((gpio_num_t)_pwr_pin);
     }
   }
 
   void begin(uint32_t baud = 9600) {
+    gpio_hold_dis((gpio_num_t)_rx_pin);
+    gpio_hold_dis((gpio_num_t)_tx_pin);
+    if (_dir_pin >= 0) gpio_hold_dis((gpio_num_t)_dir_pin);
     powerOn();
     if (_dir_pin >= 0) {
       pinMode(_dir_pin, OUTPUT);
@@ -36,12 +41,16 @@ public:
   }
 
   void end() {
+    _serial.flush();
     _serial.end();
-    // Đưa các chân UART về trạng thái INPUT để tránh rò rỉ dòng qua diode bảo vệ khi ngủ
+    // Đưa các chân UART về trạng thái INPUT không pull để tránh rò rỉ dòng qua IC RS485 khi ngủ
     pinMode(_rx_pin, INPUT);
     pinMode(_tx_pin, INPUT);
+    gpio_hold_en((gpio_num_t)_rx_pin);
+    gpio_hold_en((gpio_num_t)_tx_pin);
     if (_dir_pin >= 0) {
       pinMode(_dir_pin, INPUT);
+      gpio_hold_en((gpio_num_t)_dir_pin);
     }
     powerOff();
   }
