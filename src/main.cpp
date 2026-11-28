@@ -114,7 +114,30 @@ public:
 
 protected:
   void onSensorDataRead() override {
-    // Telemetry readback hook
+    // Nạp dữ liệu các thanh ghi Modbus vào CayenneLPP Telemetry để App hiển thị
+    int ch = 2; // Channel 1 dành riêng cho pin / nhiệt độ board
+    for (int i = 0; i < MAX_MB_CMDS; i++) {
+      if (!mb_mgr.cfg.cmds[i].enabled) continue;
+      const auto& cmd = mb_mgr.cfg.cmds[i];
+      uint16_t raw_words[16];
+      char err_buf[32];
+      int n = modbus.readRegisters(cmd.slave_id, cmd.func, cmd.reg_addr, cmd.reg_length, raw_words, err_buf, sizeof(err_buf));
+      if (n > 0) {
+        if (cmd.data_type == MB_TYPE_FLOAT && n >= 2) {
+          uint32_t raw = ModbusCommandHandler::reorder32(raw_words[0], raw_words[1], cmd.endian);
+          float val = 0;
+          memcpy(&val, &raw, 4);
+          telemetry.addAnalogInput(ch++, val);
+        } else if (cmd.data_type == MB_TYPE_S16) {
+          telemetry.addAnalogInput(ch++, (float)((int16_t)raw_words[0]));
+        } else if (cmd.data_type == MB_TYPE_S32 && n >= 2) {
+          int32_t val = (int32_t)ModbusCommandHandler::reorder32(raw_words[0], raw_words[1], cmd.endian);
+          telemetry.addAnalogInput(ch++, (float)val);
+        } else {
+          telemetry.addAnalogInput(ch++, (float)raw_words[0]);
+        }
+      }
+    }
   }
 
   int querySeriesData(uint32_t start_secs_ago, uint32_t end_secs_ago, MinMaxAvg dest[], int max_num) override {
@@ -226,44 +249,50 @@ void loop() {
   int len = strlen(command);
   while (Serial.available() && len < (int)sizeof(command) - 1) {
     char c = Serial.read();
-    if (c != '\n') {
+    if (c == '\r' || c == '\n') {
+      if (len > 0) {
+        Serial.println(); // Xuống dòng phản hồi trên Serial Monitor
+        // Trim khoảng trắng ở đuôi
+        while (len > 0 && (command[len - 1] == ' ' || command[len - 1] == '\r' || command[len - 1] == '\t')) {
+          command[--len] = 0;
+        }
+
+        // Kiểm tra trực tiếp lệnh powersave từ cổng USB hoặc Mesh
+        if (strcasecmp(command, "powersave") == 0 || strcasecmp(command, "mb powersave") == 0) {
+          if (!mb_mgr.hasValidChannel()) {
+            Serial.println("[Error] Cannot start powersave! Please set Private Channel first:");
+            Serial.println("  mb chan <channel_name> <hex_key_or_password>");
+            command[0] = 0;
+            break;
+          }
+
+          Serial.println("[Power] 'powersave' received! Entering Deep Sleep cycle now...");
+          mb_mgr.cfg.sleep_mode = 1;
+          mb_mgr.saveConfig();
+          the_mesh.executeAllActiveCommands();
+          active_until_ms = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
+          Serial.printf("[Power] RX Window open for %u seconds before sleep...\n", mb_mgr.cfg.rx_window_sec);
+          cycle_done = true;
+          command[0] = 0;
+          break;
+        }
+
+        char reply[160] = {0};
+        the_mesh.handleCommand(NULL, 0, command, reply);
+        if (reply[0]) {
+          Serial.print("  -> "); Serial.println(reply);
+        }
+        command[0] = 0;
+        if (active_until_ms != 0xFFFFFFFFUL) {
+          extendAwakeWindow(30000UL);
+        }
+      }
+      len = 0;
+    } else {
       command[len++] = c;
       command[len] = 0;
-    }
-    Serial.print(c);
-    extendAwakeWindow(30000UL); // Gia hạn thời gian thức khi người dùng tương tác
-  }
-  if (len > 0 && command[len - 1] == '\r') {
-    command[len - 1] = 0;
-
-    // Kiểm tra trực tiếp lệnh powersave từ cổng USB hoặc Mesh
-    if (strcasecmp(command, "powersave") == 0 || strcasecmp(command, "mb powersave") == 0) {
-      if (!mb_mgr.hasValidChannel()) {
-        Serial.println("\n[Error] Cannot start powersave! Please set Private Channel first:");
-        Serial.println("  mb chan <channel_name> <hex_key_or_password>");
-        command[0] = 0;
-        return;
-      }
-
-      Serial.println("\n[Power] 'powersave' received! Entering Deep Sleep cycle now...");
-      mb_mgr.cfg.sleep_mode = 1;
-      mb_mgr.saveConfig();
-      the_mesh.executeAllActiveCommands();
-      active_until_ms = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
-      Serial.printf("[Power] RX Window open for %u seconds before sleep...\n", mb_mgr.cfg.rx_window_sec);
-      cycle_done = true;
-      command[0] = 0;
-      return;
-    }
-
-    char reply[160] = {0};
-    the_mesh.handleCommand(NULL, 0, command, reply);
-    if (reply[0]) {
-      Serial.print("  -> "); Serial.println(reply);
-    }
-    command[0] = 0;
-    if (active_until_ms != 0xFFFFFFFFUL) {
-      extendAwakeWindow(30000UL);
+      Serial.print(c);
+      extendAwakeWindow(30000UL); // Gia hạn thời gian thức khi người dùng tương tác
     }
   }
 
