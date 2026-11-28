@@ -159,6 +159,9 @@ void halt() { while (1); }
 static char command[160];
 
 void setup() {
+  // Giảm xung nhịp CPU ESP32-C3 xuống 40MHz ngay từ đầu
+  setCpuFrequencyMhz(40);
+
   // 1. Tối ưu năng lượng: Tắt hoàn toàn radio WiFi và Bluetooth BLE của ESP32-C3
   esp_wifi_stop();
   esp_wifi_deinit();
