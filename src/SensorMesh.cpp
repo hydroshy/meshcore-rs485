@@ -457,8 +457,10 @@ void SensorMesh::handleCommand(ClientInfo* from, uint32_t sender_timestamp, char
   }
 
   // first, see if this is a custom-handled CLI command (ie. in main.cpp)
-  if (handleCustomCommand(sender_timestamp, command, reply)) {
-    return;   // command has been handled
+  if (from == NULL || from->isAdmin()) {
+    if (handleCustomCommand(sender_timestamp, command, reply)) {
+      return;   // command has been handled
+    }
   }
 
   // handle sensor-specific CLI commands
@@ -476,8 +478,8 @@ void SensorMesh::handleCommand(ClientInfo* from, uint32_t sender_timestamp, char
       if (mesh::Utils::fromHex(pubkey, hex_len / 2, hex)) {
         uint8_t perms = atoi(sp);
         if (acl.applyPermissions(self_id, pubkey, hex_len / 2, perms)) {
-          dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);   // trigger acl.save()
-          strcpy(reply, "OK");
+          acl.save(_fs);   // Save immediately so it won't be lost on reboot or sleep
+          strcpy(reply, "OK - ACL saved");
         } else {
           strcpy(reply, "Err - invalid params");
         }
@@ -639,7 +641,11 @@ void SensorMesh::onPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender_i
     } else {
       MESH_DEBUG_PRINTLN("onPeerDataRecv: possible replay attack detected");
     }
-  } else if (type == PAYLOAD_TYPE_TXT_MSG && len > 5 && from->isAdmin()) {   // a CLI command
+  } else if (type == PAYLOAD_TYPE_TXT_MSG && len > 5) {   // a CLI command or direct message
+    if (!from->isAdmin()) {
+      MESH_DEBUG_PRINTLN("CLI denied: sender not Admin in ACL");
+      return;
+    }
     uint32_t sender_timestamp;
     memcpy(&sender_timestamp, data, 4);  // timestamp (by sender's RTC clock - which could be wrong)
     uint8_t flags = (data[4] >> 2);   // message attempt number, and other flags
