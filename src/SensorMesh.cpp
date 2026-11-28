@@ -653,6 +653,29 @@ void SensorMesh::onPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender_i
     if (sender_timestamp > from->last_timestamp) {  // prevent replay attacks
       if (flags == TXT_TYPE_PLAIN) {
         bool handled = handleIncomingMsg(*from, sender_timestamp, &data[5], flags, len - 5);
+        if (!handled && from->isAdmin()) {
+          // Lệnh CLI gửi dưới dạng tin nhắn Text thường từ App
+          uint8_t temp[166];
+          char *command = (char *) &data[5];
+          char *reply = (char *) &temp[5];
+          handleCommand(from, sender_timestamp, command, reply);
+          int text_len = strlen(reply);
+          if (text_len > 0) {
+            uint32_t timestamp = getRTCClock()->getCurrentTimeUnique();
+            if (timestamp == sender_timestamp) timestamp++;
+            memcpy(temp, &timestamp, 4);
+            temp[4] = 0; // TXT_TYPE_PLAIN
+            auto reply_pkt = createDatagram(PAYLOAD_TYPE_TXT_MSG, from->id, secret, temp, 5 + text_len);
+            if (reply_pkt) {
+              if (from->out_path_len == OUT_PATH_UNKNOWN) {
+                sendFloodReply(reply_pkt, CLI_REPLY_DELAY_MILLIS, packet->getPathHashSize());
+              } else {
+                sendDirect(reply_pkt, from->out_path, from->out_path_len, CLI_REPLY_DELAY_MILLIS);
+              }
+            }
+          }
+          handled = true;
+        }
         if (handled) { // if msg was handled then send an ack
           uint32_t ack_hash;    // calc truncated hash of the message timestamp + text + sender pub_key, to prove to sender that we got it
           mesh::Utils::sha256((uint8_t *) &ack_hash, 4, data, 5 + strlen((char *)&data[5]), from->id.pub_key, PUB_KEY_SIZE);
