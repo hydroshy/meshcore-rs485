@@ -117,7 +117,7 @@ public:
     cfg.channel_name[0] = 0; // Để trống: bắt buộc người dùng cấu hình Private Channel trước khi phát
     cfg.is_private = 0;
     cfg.sleep_mode = 1;      // Mặc định bật Deep Sleep (Class A)
-    cfg.rx_window_sec = 5;   // Cửa sổ nhận lệnh 5 giây
+    cfg.rx_window_sec = 0;   // Mặc định 0s: gửi xong ngủ liền ngay lập tức
 #ifdef RS485_PWR_PIN
     cfg.rs485_pwr_pin = RS485_PWR_PIN;
 #else
@@ -444,12 +444,12 @@ public:
     }
     if (strncmp(command, "mb sleep rx ", 12) == 0) {
       int rx = atoi(command + 12);
-      if (rx >= 1 && rx <= 60) {
+      if (rx >= 0 && rx <= 60) {
         cfg.rx_window_sec = (uint8_t)rx;
         saveConfig();
         snprintf(reply, reply_size, "OK: RX window = %ds", rx);
       } else {
-        snprintf(reply, reply_size, "Err: rx must be 1-60s");
+        snprintf(reply, reply_size, "Err: rx must be 0-60s");
       }
       return true;
     }

@@ -225,23 +225,25 @@ void setup() {
       Serial.println("\n[Power] Wake from Deep Sleep (Class A cycle).");
       the_mesh.executeAllActiveCommands();
 
-      // Cửa sổ nhận lệnh RX Window trước khi ngủ lại
-      active_until_ms = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
-      Serial.printf("[Power] RX Window open for %u seconds...\n", mb_mgr.cfg.rx_window_sec);
-      while (millis() < active_until_ms) {
-        the_mesh.loop();
-        if (pending_powersave && millis() >= powersave_at_ms) {
-          pending_powersave = false;
-          break;
+      // Cửa sổ nhận lệnh RX Window trước khi ngủ lại (nếu rx_window_sec > 0)
+      if (mb_mgr.cfg.rx_window_sec > 0) {
+        active_until_ms = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
+        Serial.printf("[Power] RX Window open for %u seconds...\n", mb_mgr.cfg.rx_window_sec);
+        while (millis() < active_until_ms) {
+          the_mesh.loop();
+          if (pending_powersave && millis() >= powersave_at_ms) {
+            pending_powersave = false;
+            break;
+          }
+          delay(10);
         }
-        delay(10);
       }
 
       uint32_t sleep_sec = (mb_mgr.cfg.cycle_sec > mb_mgr.cfg.rx_window_sec) ?
                            (mb_mgr.cfg.cycle_sec - mb_mgr.cfg.rx_window_sec) : mb_mgr.cfg.cycle_sec;
       if (sleep_sec < 5) sleep_sec = 5;
 
-      Serial.printf("[Power] RX Window closed. Entering Deep Sleep for %u seconds...\n", sleep_sec);
+      Serial.printf("[Power] Entering Deep Sleep for %u seconds...\n", sleep_sec);
       Serial.flush();
       modbus.end();
       board.enterDeepSleep(sleep_sec);
