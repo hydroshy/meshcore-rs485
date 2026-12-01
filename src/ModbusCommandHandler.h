@@ -112,7 +112,11 @@ public:
     cfg.is_private = 0;
     cfg.sleep_mode = 1;      // Mặc định bật Deep Sleep (Class A)
     cfg.rx_window_sec = 5;   // Cửa sổ nhận lệnh 5 giây
+#ifdef RS485_PWR_PIN
+    cfg.rs485_pwr_pin = RS485_PWR_PIN;
+#else
     cfg.rs485_pwr_pin = -1;  // Chưa kích hoạt chân ngắt nguồn RS485
+#endif
     cfg.reserved = 0;
     if (modbus) modbus->setPwrPin(cfg.rs485_pwr_pin);
   }

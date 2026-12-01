@@ -16,14 +16,14 @@ public:
       gpio_hold_dis((gpio_num_t)_pwr_pin);
       pinMode(_pwr_pin, OUTPUT);
       digitalWrite(_pwr_pin, HIGH);
-      delay(20); // Delay ổn định nguồn cho IC RS485 & sensor
+      delay(800); // Chờ TPS63200 ổn định 5V và cảm biến ZTS-3002 khởi động xong
     }
   }
 
   void powerOff() {
     if (_pwr_pin >= 0) {
+      pinMode(_pwr_pin, OUTPUT);
       digitalWrite(_pwr_pin, LOW);
-      pinMode(_pwr_pin, INPUT_PULLDOWN);
       gpio_hold_en((gpio_num_t)_pwr_pin);
     }
   }
