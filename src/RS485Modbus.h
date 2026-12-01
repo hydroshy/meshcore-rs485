@@ -43,13 +43,16 @@ public:
   void end() {
     _serial.flush();
     _serial.end();
-    // Đưa các chân UART về trạng thái INPUT không pull để tránh rò rỉ dòng qua IC RS485 khi ngủ
-    pinMode(_rx_pin, INPUT);
-    pinMode(_tx_pin, INPUT);
+    // Gỡ khỏi UART matrix và kéo về 0V (INPUT_PULLDOWN) để không cấp áp 3.3V vào RS485 khi TPS tắt nguồn
+    gpio_reset_pin((gpio_num_t)_rx_pin);
+    gpio_reset_pin((gpio_num_t)_tx_pin);
+    pinMode(_rx_pin, INPUT_PULLDOWN);
+    pinMode(_tx_pin, INPUT_PULLDOWN);
     gpio_hold_en((gpio_num_t)_rx_pin);
     gpio_hold_en((gpio_num_t)_tx_pin);
     if (_dir_pin >= 0) {
-      pinMode(_dir_pin, INPUT);
+      gpio_reset_pin((gpio_num_t)_dir_pin);
+      pinMode(_dir_pin, INPUT_PULLDOWN);
       gpio_hold_en((gpio_num_t)_dir_pin);
     }
     powerOff();
