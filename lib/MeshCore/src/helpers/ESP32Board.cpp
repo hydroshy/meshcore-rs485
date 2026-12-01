@@ -82,12 +82,6 @@ void ESP32Board::enterDeepSleep(uint32_t secs) {
     sensors.getLocationProvider()->stop();
   }
 
-  // Tắt toàn bộ các LED nội trên bo mạch (User LED, TX LED)
-#if defined(LED_BUILTIN)
-  pinMode(LED_BUILTIN, OUTPUT);
-  digitalWrite(LED_BUILTIN, HIGH); // LED Xiao C3 thường active LOW -> HIGH là tắt
-  gpio_hold_en((gpio_num_t)LED_BUILTIN);
-#endif
 #if defined(P_LORA_TX_LED)
   pinMode(P_LORA_TX_LED, OUTPUT);
   digitalWrite(P_LORA_TX_LED, LOW);

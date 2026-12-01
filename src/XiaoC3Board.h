@@ -13,9 +13,6 @@ public:
     esp_reset_reason_t reason = esp_reset_reason();
     if (reason == ESP_RST_DEEPSLEEP) {
       gpio_deep_sleep_hold_dis();
-#if defined(LED_BUILTIN)
-      gpio_hold_dis((gpio_num_t)LED_BUILTIN);
-#endif
 #if defined(P_LORA_NSS)
       gpio_hold_dis((gpio_num_t)P_LORA_NSS);
 #endif
@@ -57,11 +54,6 @@ public:
   #ifdef P_LORA_TX_LED
     pinMode(P_LORA_TX_LED, OUTPUT);
     digitalWrite(P_LORA_TX_LED, LOW);
-  #endif
-
-  #ifdef LED_BUILTIN
-    pinMode(LED_BUILTIN, OUTPUT);
-    digitalWrite(LED_BUILTIN, HIGH); // Tắt LED vàng mặc định trên Xiao ESP32-C3
   #endif
   }
 
