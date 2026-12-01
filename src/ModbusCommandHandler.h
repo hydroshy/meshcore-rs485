@@ -408,10 +408,14 @@ public:
     }
 
     // 7. mb sleep [mode 0|1|2] [rx <sec>] [pwr <pin>]
-    if (strcmp(command, "powersave") == 0 || strcmp(command, "mb powersave") == 0) {
+    if (strcasecmp(command, "powersave") == 0 || strcasecmp(command, "mb powersave") == 0) {
+      if (!hasValidChannel()) {
+        snprintf(reply, reply_size, "Err: Set Private Channel first (mb chan <name> <key>)");
+        return true;
+      }
       cfg.sleep_mode = 1;
       saveConfig();
-      snprintf(reply, reply_size, "OK: Powersave engaged. Starting Deep Sleep mode...");
+      snprintf(reply, reply_size, "OK: Powersave engaged. Sleeping in 3s...");
       return true;
     }
     if (strcmp(command, "mb sleep") == 0) {

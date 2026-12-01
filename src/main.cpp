@@ -24,6 +24,8 @@ ModbusCommandHandler mb_mgr;
 static uint32_t active_until_ms = 0;
 static bool is_wake_from_deepsleep = false;
 static bool cycle_done = false;
+static bool pending_powersave = false;
+static uint32_t powersave_at_ms = 0;
 
 void extendAwakeWindow(uint32_t extra_ms = 30000) {
   uint32_t new_target = millis() + extra_ms;
@@ -146,8 +148,18 @@ protected:
 
   // CLI Handler ủy quyền cho ModbusCommandHandler xử lý
   bool handleCustomCommand(uint32_t sender_timestamp, char* command, char* reply) override {
-    extendAwakeWindow(30000UL); // Có lệnh gửi từ xa -> gia hạn cửa sổ thức thêm 30s
-    return mb_mgr.handleCLI(command, reply, 160, modbus);
+    if (mb_mgr.handleCLI(command, reply, 160, modbus)) {
+      if ((strcasecmp(command, "powersave") == 0 || strcasecmp(command, "mb powersave") == 0) && mb_mgr.hasValidChannel()) {
+        pending_powersave = true;
+        powersave_at_ms = millis() + 2500UL; // Chờ 2.5s để radio gửi reply về App trước khi Deep Sleep
+        active_until_ms = powersave_at_ms;
+      } else {
+        extendAwakeWindow(30000UL); // Có lệnh gửi từ xa -> gia hạn cửa sổ thức thêm 30s
+      }
+      return true;
+    }
+    extendAwakeWindow(30000UL);
+    return false;
   }
 };
 
@@ -214,10 +226,14 @@ void setup() {
       the_mesh.executeAllActiveCommands();
 
       // Cửa sổ nhận lệnh RX Window trước khi ngủ lại
-      uint32_t rx_end = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
+      active_until_ms = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
       Serial.printf("[Power] RX Window open for %u seconds...\n", mb_mgr.cfg.rx_window_sec);
-      while (millis() < rx_end) {
+      while (millis() < active_until_ms) {
         the_mesh.loop();
+        if (pending_powersave && millis() >= powersave_at_ms) {
+          pending_powersave = false;
+          break;
+        }
         delay(10);
       }
 
@@ -325,6 +341,22 @@ void loop() {
 
   // 2. Mesh runtime: xử lý các gói tin LoRa Mesh nhận được
   the_mesh.loop();
+
+  // Xử lý lệnh powersave gửi từ xa qua App MeshCore (sau khi đã chờ gửi reply xong)
+  if (pending_powersave && millis() >= powersave_at_ms) {
+    pending_powersave = false;
+    Serial.println("\n[Power] Remote 'powersave' triggered! Reading sensors, sending & sleeping...");
+    the_mesh.executeAllActiveCommands();
+
+    uint32_t sleep_sec = (mb_mgr.cfg.cycle_sec > mb_mgr.cfg.rx_window_sec) ?
+                         (mb_mgr.cfg.cycle_sec - mb_mgr.cfg.rx_window_sec) : mb_mgr.cfg.cycle_sec;
+    if (sleep_sec < 5) sleep_sec = 5;
+
+    Serial.printf("[Power] Entering Deep Sleep for %u seconds...\n", sleep_sec);
+    Serial.flush();
+    modbus.end();
+    board.enterDeepSleep(sleep_sec);
+  }
 
   // 3. Quản lý năng lượng theo sleep_mode
   if (mb_mgr.cfg.sleep_mode == 2) {
