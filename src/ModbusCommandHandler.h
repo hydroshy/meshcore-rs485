@@ -79,6 +79,12 @@ public:
       if (f && f.size() == sizeof(ModbusSystemConfig)) {
         f.read((uint8_t*)&cfg, sizeof(ModbusSystemConfig));
         f.close();
+#ifdef RS485_PWR_PIN
+        if (cfg.rs485_pwr_pin < 0) {
+          cfg.rs485_pwr_pin = RS485_PWR_PIN;
+          saveConfig();
+        }
+#endif
         if (modbus) modbus->setPwrPin(cfg.rs485_pwr_pin);
         return;
       }

@@ -105,6 +105,10 @@ void ESP32Board::enterDeepSleep(uint32_t secs) {
     esp_sleep_enable_timer_wakeup(secs * 1000000ULL);
   }
 
+#if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32C6) || defined(ESP32)
+  gpio_deep_sleep_hold_en();
+#endif
+
   // Finally set ESP32 into deepsleep
   esp_deep_sleep_start(); // CPU halts here and never returns!
 }
