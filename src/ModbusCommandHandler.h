@@ -70,8 +70,7 @@ class ModbusCommandHandler {
 public:
   ModbusSystemConfig cfg;
 
-  ModbusCommandHandler() : _current_cmd_idx(0), _is_running_cycle(false),
-                           _next_dg_time(0), _next_cycle_start(0) {}
+  ModbusCommandHandler() : _current_cmd_idx(0), _next_cycle_start(0) {}
 
   void loadConfig(RS485Modbus* modbus = nullptr) {
     if (SPIFFS.exists(MB_CONFIG_FILE)) {
@@ -565,39 +564,19 @@ public:
     return false;
   }
 
-  // Máy trạng thái lập lịch quét cycle & datagram
-  // Trả về true nếu có datagram cần gửi, lưu nội dung vào out_msg
-  bool processScheduler(uint32_t now_ms, RS485Modbus& modbus, char* out_msg, size_t out_size) {
-    if (cfg.cycle_sec == 0 || getActiveCmdCount() == 0) return false;
+  // Class A scheduler: call once per wake. Reads exactly one enabled command.
+  // Trả về true nếu có datagram cần gửi, lưu nội dung vào out_msg.
+  // cycle_sec counted from last datagram; next wake = now + cycle_sec.
+  uint32_t processScheduler(uint32_t now_ms, RS485Modbus& modbus, char* out_msg, size_t out_size) {
+    if (cfg.cycle_sec == 0 || getActiveCmdCount() == 0) return 0;
+    if (now_ms < _next_cycle_start) return 0;
 
-    // Nếu chưa trong đợt phát chu kỳ: kiểm tra xem đã đến giờ bắt đầu chu kỳ mới chưa
-    if (!_is_running_cycle) {
-      if (now_ms >= _next_cycle_start) {
-        _is_running_cycle = true;
-        _current_cmd_idx = 0;
-        _next_dg_time = now_ms; // Phát lệnh đầu tiên ngay lập tức
-        _next_cycle_start = now_ms + (cfg.cycle_sec * 1000UL);
-      } else {
-        return false;
-      }
-    }
-
-    // Đang trong tiến trình phát lần lượt từng datagram
-    if (now_ms < _next_dg_time) return false;
-
-    // Tìm lệnh cmd_id tiếp theo đang được kích hoạt
+    // Tìm lệnh cmd_id tiếp theo đang được kích hoạt (vòng qua MAX_MB_CMDS)
     while (_current_cmd_idx < MAX_MB_CMDS && !cfg.cmds[_current_cmd_idx].enabled) {
       _current_cmd_idx++;
     }
+    if (_current_cmd_idx >= MAX_MB_CMDS) _current_cmd_idx = 0;
 
-    // Nếu đã duyệt hết tất cả các lệnh trong chu kỳ này
-    if (_current_cmd_idx >= MAX_MB_CMDS) {
-      _is_running_cycle = false;
-      _current_cmd_idx = 0;
-      return false;
-    }
-
-    // Tiến hành đọc Modbus cho lệnh này
     const auto& cmd = cfg.cmds[_current_cmd_idx];
     uint16_t raw_words[16];
     char err_buf[40];
@@ -606,21 +585,21 @@ public:
     char val_str[36];
     if (n > 0) {
       formatValueString(cmd, raw_words, n, val_str, sizeof(val_str));
-      // Tối ưu hóa cực hạn: Loại bỏ [S:.. R:..], chỉ giữ mã lệnh #<id> và giá trị
       snprintf(out_msg, out_size, "#%d: %s", _current_cmd_idx, val_str);
     } else {
       snprintf(out_msg, out_size, "#%d: Err", _current_cmd_idx);
     }
-
-    // Lên lịch phát cho datagram tiếp theo
     _current_cmd_idx++;
-    _next_dg_time = now_ms + (cfg.cycle_dg_sec * 1000UL);
-    return true;
+
+    // Sleep seconds measured from this wake's TX: class A sends one datagram per wake,
+    // so cycle_dg_sec is only the floor; rx_window_sec is subtracted in main.
+    uint32_t interval = cfg.cycle_dg_sec;
+    if (cfg.cycle_sec > interval) interval = cfg.cycle_sec;
+    _next_cycle_start = now_ms + (interval * 1000UL);
+    return interval;
   }
 
 private:
   int      _current_cmd_idx;
-  bool     _is_running_cycle;
-  uint32_t _next_dg_time;
   uint32_t _next_cycle_start;
 };

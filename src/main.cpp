@@ -35,6 +35,9 @@ void extendAwakeWindow(uint32_t extra_ms = 30000) {
 }
 
 class ModbusSensorNode : public SensorMesh {
+private:
+  bool _inScheduledSend = false;
+
 public:
   ModbusSensorNode(mesh::MainBoard& b, mesh::Radio& r, mesh::MillisecondClock& ms,
                    mesh::RNG& rng, mesh::RTCClock& rtc, mesh::MeshTables& t)
@@ -46,6 +49,7 @@ public:
       Serial.println("[TX Skipped] No Private Channel set! Configure with 'mb chan <name> <key>'.");
       return false;
     }
+    uint32_t before = getNumSentFlood() + getNumSentDirect();
 
     mesh::GroupChannel grp;
     grp.hash[0] = mb_mgr.cfg.channel_hash[0];
@@ -60,11 +64,16 @@ public:
     if (len < 0) return false;
 
     auto pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, grp, temp, 5 + len);
-    if (pkt) {
-      sendFlood(pkt);
-      return true;
+    if (pkt) sendFlood(pkt); else return false;
+    // Block until radio reports the datagram transmitted (or send timeout in Dispatcher).
+    // Dispatcher::loop() starts queued TX and clears it on isSendComplete().
+    uint32_t deadline = millis() + 15000UL;
+    while ((getNumSentFlood() + getNumSentDirect()) == before && (int32_t)(millis() - deadline) < 0) {
+      loop();
+      delay(5);
     }
-    return false;
+    return (getNumSentFlood() + getNumSentDirect()) > before;
+
   }
 
   // Thực hiện quét toàn bộ lệnh Modbus kích hoạt và gửi tin ngay (Class A Uplink)
@@ -106,12 +115,48 @@ public:
     modbus.end();
   }
 
-  void checkAndPerformAutoSend() {
-    char datagram_msg[80];
-    if (mb_mgr.processScheduler(millis(), modbus, datagram_msg, sizeof(datagram_msg))) {
-      sendGroupTextMessage(datagram_msg);
-      Serial.printf("[TX -> %s] %s\n", mb_mgr.cfg.channel_name, datagram_msg);
+  void enterClassASleep(uint32_t interval_sec) {
+    uint32_t sleep_sec = interval_sec;
+    if (mb_mgr.cfg.rx_window_sec >= sleep_sec) sleep_sec = 1;
+    else sleep_sec -= mb_mgr.cfg.rx_window_sec;
+    if (sleep_sec == 0) sleep_sec = 1;
+
+    // RX window after TX; commands received here count toward next cycle (RTC timestamped).
+    active_until_ms = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
+    while (millis() < active_until_ms) {
+      loop();
+      if (pending_powersave && millis() >= powersave_at_ms) { pending_powersave = false; break; }
+      delay(10);
     }
+
+    Serial.printf("[Power] Deep sleep %us after TX (cycle=%us dg=%us rx=%us)...\n",
+                  sleep_sec, mb_mgr.cfg.cycle_sec, mb_mgr.cfg.cycle_dg_sec, mb_mgr.cfg.rx_window_sec);
+    Serial.flush();
+    modbus.end();
+    board.enterDeepSleep(sleep_sec);
+  }
+
+  void checkAndPerformAutoSend() {
+    if (_inScheduledSend) return;  // Re-entrant call from sendGroupTextMessage()'s TX wait loop
+    _inScheduledSend = true;
+
+    char datagram_msg[80];
+    // ESP32 deep sleep resets UART pins; bring RS485/TPS power up before reading.
+    modbus.begin(RS485_BAUD);
+    mesh::RTCClock* rtc = getRTCClock();
+    uint32_t t_before = rtc->getCurrentTime();
+    uint32_t interval_sec = mb_mgr.processScheduler(millis(), modbus, datagram_msg, sizeof(datagram_msg));
+    if (interval_sec && sendGroupTextMessage(datagram_msg)) {
+      Serial.printf("[TX -> %s] %s\n", mb_mgr.cfg.channel_name, datagram_msg);
+      // Clock must be running for datagram timestamps; tick() copies elapsed millis into RTC.
+      if (rtc->getCurrentTime() == t_before) rtc->tick();
+      // cycle is measured from the last datagram TX, not from wake start.
+      enterClassASleep(interval_sec);
+    } else {
+      modbus.end();
+    }
+
+    _inScheduledSend = false;
   }
 
 protected:
@@ -223,30 +268,8 @@ void setup() {
       active_until_ms = 0xFFFFFFFFUL;
     } else {
       Serial.println("\n[Power] Wake from Deep Sleep (Class A cycle).");
-      the_mesh.executeAllActiveCommands();
-
-      // Cửa sổ nhận lệnh RX Window trước khi ngủ lại (nếu rx_window_sec > 0)
-      if (mb_mgr.cfg.rx_window_sec > 0) {
-        active_until_ms = millis() + (mb_mgr.cfg.rx_window_sec * 1000UL);
-        Serial.printf("[Power] RX Window open for %u seconds...\n", mb_mgr.cfg.rx_window_sec);
-        while (millis() < active_until_ms) {
-          the_mesh.loop();
-          if (pending_powersave && millis() >= powersave_at_ms) {
-            pending_powersave = false;
-            break;
-          }
-          delay(10);
-        }
-      }
-
-      uint32_t sleep_sec = (mb_mgr.cfg.cycle_sec > mb_mgr.cfg.rx_window_sec) ?
-                           (mb_mgr.cfg.cycle_sec - mb_mgr.cfg.rx_window_sec) : mb_mgr.cfg.cycle_sec;
-      if (sleep_sec < 5) sleep_sec = 5;
-
-      Serial.printf("[Power] Entering Deep Sleep for %u seconds...\n", sleep_sec);
-      Serial.flush();
-      modbus.end();
-      board.enterDeepSleep(sleep_sec);
+      // Class A: exactly one datagram per wake, TX completion checked in sendGroupTextMessage().
+      the_mesh.checkAndPerformAutoSend();
     }
   } else {
     // Cold boot (cắm cáp USB hoặc bấm nút Reset cứng):
